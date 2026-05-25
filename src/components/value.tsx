@@ -1,0 +1,189 @@
+import { useStacValue } from "@/hooks/stac";
+import { useStore } from "@/store";
+import type { StacAssets, StacValue } from "@/types/stac";
+import { exceedsMercatorBounds } from "@/utils/projection";
+import {
+  conformsToFreeTextCollectionSearch,
+  getLink,
+  getSpatialExtent,
+  getStacTitle,
+  getThumbnailAsset,
+  sanitizeBbox,
+} from "@/utils/stac";
+import { Badge, Heading, HStack, Stack } from "@chakra-ui/react";
+import { GeoJsonLayer } from "@deck.gl/layers";
+import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
+import bbox from "@turf/bbox";
+import bboxPolygon from "@turf/bbox-polygon";
+import type { Feature, FeatureCollection, GeoJsonProperties } from "geojson";
+import { useEffect, useMemo } from "react";
+import type { Collection, Link } from "@/api/generated/model";
+import Assets from "./assets";
+import Breadcrumbs from "./breadcrumbs";
+import Buttons from "./buttons";
+import Children from "./children";
+import { CollectionsEndpoint } from "./collections";
+import Extensions from "./extensions";
+import { ItemLinks } from "./items";
+import Links from "./links";
+import Properties from "./properties";
+import Search from "./search";
+import Description from "./ui/description";
+import Thumbnail from "./ui/thumbnail";
+import Visualization from "./visualization";
+
+export default function Value({
+  value,
+}: {
+  href: string
+  value: StacValue;
+  connection?: AsyncDuckDBConnection;
+}) {
+  const lineColor = useStore((store) => store.lineColor);
+  const setValueBbox = useStore((store) => store.setValueBbox);
+  const setLayer = useStore((store) => store.setLayer);
+  const hrefIsParquet = useStore((store) => store.hrefIsParquet);
+  const setProjection = useStore((store) => store.setProjection);
+  const version = 'stac_version' in value ? value.stac_version : '';
+  const thumbnailAsset = getThumbnailAsset(value);
+  const description = 'description' in value ? value.description : '';
+  const collectionsLink = getLink(value, "data");
+  const childLinks = value.links?.filter((link) => link.rel === "child");
+  /* const itemLinks = value.links?.filter((link) => link.rel === "item"); */
+  const rootLink = getLink(value, "root");
+  const properties = 'properties' in value && value.properties as GeoJsonProperties | undefined;
+  const assets = 'assets' in value && value.assets as StacAssets | undefined;
+
+  useEffect(() => {
+    switch (value.type) {
+      case "Collection":
+        setValueBbox(sanitizeBbox(getSpatialExtent(value)));
+        break;
+      case "Feature":
+        setValueBbox((value.bbox && sanitizeBbox(value.bbox)) || null);
+        break;
+      case "FeatureCollection": {
+        const fcBbox = sanitizeBbox(bbox(value as FeatureCollection));
+        setValueBbox(fcBbox);
+        if (fcBbox && exceedsMercatorBounds(fcBbox)) {
+          setProjection("globe");
+        }
+        break;
+      }
+    }
+  }, [value, setValueBbox, hrefIsParquet, setProjection]);
+
+  useEffect(() => {
+    setLayer(
+      "value",
+      new GeoJsonLayer({
+        id: "value",
+        data: (value && toGeoJson(value)) || undefined,
+        filled: true,
+        getFillColor: [0, 0, 0, 0],
+        getLineColor: lineColor,
+        getLineWidth: 2,
+        lineWidthUnits: "pixels",
+      })
+    );
+
+    return () => {
+      setLayer("value", undefined);
+    };
+  }, [value, setLayer, lineColor]);
+
+  function isStacWithExtensions(
+    value: StacValue
+  ): value is StacValue & { stac_extensions?: string[] } {
+    return "stac_extensions" in value;
+  }
+
+  interface HasAssets {
+    assets: StacAssets;
+  }
+  
+  function isHasAssets(value: StacValue): value is StacValue & HasAssets {
+    return "assets" in value && value.assets != null;
+  }
+
+  return (
+    <Stack gap={4}>
+      <Stack gap={4}>
+        <Stack gap={2}>
+          <Heading lineHeight={"shorter"}>
+            <HStack gap={4} wrap={"wrap"}>
+              {getStacTitle(value)}
+              {version && <Badge variant={"surface"}>{version}</Badge>}
+            </HStack>
+          </Heading>
+          {isStacWithExtensions(value) && Array.isArray(value.stac_extensions) && (
+            <Extensions extensions={value.stac_extensions} />
+          )}
+        </Stack>
+        <Breadcrumbs value={value} />
+        {thumbnailAsset && <Thumbnail asset={thumbnailAsset} />}
+        {description && <Description description={description} />}
+        <Buttons value={value} />
+      </Stack>
+
+      <Stack>
+        {isHasAssets(value) && (
+          <Visualization
+            links={value.links || []}
+            assets={value.assets as StacAssets}
+          />
+        )}
+        {collectionsLink && (
+          <CollectionsEndpoint
+            link={collectionsLink}
+            hasCollectionSearch={conformsToFreeTextCollectionSearch(value)}
+          />
+        )}
+        {!collectionsLink && childLinks && childLinks?.length > 0 && (
+          <Children links={childLinks} />
+        )}
+        {value.type === 'Collection'  && <ItemLinks />}
+        {rootLink && <Root link={rootLink} value={value} />}
+        {properties && <Properties properties={properties} />}
+        {assets && <Assets assets={assets} />}
+        {value.links && value.links.length > 0 && <Links links={value.links} />}
+      </Stack>
+
+{/*       {hrefIsParquet && connection && (
+        <StacGeoparquet href={href} connection={connection} />
+      )} */}
+    </Stack>
+  );
+}
+
+function Root({ value, link }: { value: StacValue; link: Link }) {
+  const result = useStacValue({ href: link.href });
+
+  const searchLink = useMemo(() => {
+    return result.data && getLink(result.data, "search");
+  }, [result]);
+
+  return searchLink && value.type === "Collection" ? (
+    <Search link={searchLink} collection={value} />
+  ) : null;
+}
+
+function toGeoJson(value: StacValue) {
+  switch (value.type) {
+    case "Collection":
+      return collectionToFeature(value);
+    case "Feature":
+      return value as Feature;
+    case "FeatureCollection":
+      return value as FeatureCollection;
+  }
+}
+
+function collectionToFeature(collection: Collection) {
+  const bbox = sanitizeBbox(getSpatialExtent(collection)) || [
+    -180, -90, 180, 90,
+  ];
+  return bboxPolygon(bbox, {
+    id: collection.id,
+  });
+}
